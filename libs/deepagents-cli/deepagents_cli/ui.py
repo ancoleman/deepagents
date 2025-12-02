@@ -495,7 +495,21 @@ def show_interactive_help() -> None:
     console.print()
 
     for cmd, desc in COMMANDS.items():
+        # Use wider spacing for /model command description
         console.print(f"  /{cmd:<12} {desc}", style=COLORS["dim"])
+
+    console.print()
+    console.print("[bold]Model Commands:[/bold]", style=COLORS["primary"])
+    console.print("  /model              Show current model", style=COLORS["dim"])
+    console.print("  /model list         List available models", style=COLORS["dim"])
+    console.print(
+        "  /model <name>       Switch to a different model (e.g., /model haiku)",
+        style=COLORS["dim"],
+    )
+    console.print(
+        "                      Supports aliases: haiku, opus, sonnet, gpt4, gemini",
+        style=COLORS["dim"],
+    )
 
     console.print()
     console.print("[bold]Editing Features:[/bold]", style=COLORS["primary"])
@@ -556,6 +570,9 @@ def show_help() -> None:
     console.print("  --agent NAME                  Agent identifier (default: agent)")
     console.print("  --auto-approve                Auto-approve tool usage without prompting")
     console.print(
+        "  --model, -m MODEL             Model to use (e.g., haiku, opus, claude-sonnet-4-5-20250929)"
+    )
+    console.print(
         "  --sandbox TYPE                Remote sandbox for execution (modal, runloop, daytona)"
     )
     console.print("  --sandbox-id ID               Reuse existing sandbox (skips creation/cleanup)")
@@ -567,6 +584,14 @@ def show_help() -> None:
     )
     console.print(
         "  deepagents --agent mybot                # Start with agent named 'mybot'",
+        style=COLORS["dim"],
+    )
+    console.print(
+        "  deepagents --model haiku                # Start with Claude Haiku",
+        style=COLORS["dim"],
+    )
+    console.print(
+        "  deepagents -m opus                      # Start with Claude Opus (short flag)",
         style=COLORS["dim"],
     )
     console.print(
@@ -630,6 +655,7 @@ def show_help() -> None:
 
     console.print("[bold]Interactive Commands:[/bold]", style=COLORS["primary"])
     console.print("  /help           Show available commands and features", style=COLORS["dim"])
+    console.print("  /model          Show current model, list models, or switch", style=COLORS["dim"])
     console.print("  /clear          Clear screen and reset conversation", style=COLORS["dim"])
     console.print("  /tokens         Show token usage for current session", style=COLORS["dim"])
     console.print("  /quit, /exit    Exit the session", style=COLORS["dim"])

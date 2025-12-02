@@ -44,10 +44,103 @@ DEEP_AGENTS_ASCII = """
 COMMANDS = {
     "clear": "Clear screen and reset conversation",
     "help": "Show help information",
+    "model": "Show current model or switch models (/model, /model list, /model <name>)",
     "tokens": "Show token usage for current session",
     "quit": "Exit the CLI",
     "exit": "Exit the CLI",
 }
+
+# Available models by provider
+AVAILABLE_MODELS = {
+    "anthropic": [
+        "claude-sonnet-4-5-20250929",
+        "claude-haiku-4-5-20250929",
+        "claude-opus-4-5-20250929",
+    ],
+    "openai": [
+        "gpt-4o",
+        "gpt-4o-mini",
+        "gpt-4-turbo",
+        "o1",
+        "o1-mini",
+        "o3-mini",
+    ],
+    "google": [
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
+        "gemini-1.5-pro",
+        "gemini-1.5-flash",
+    ],
+}
+
+# Model aliases for convenience (maps short name -> full model name)
+MODEL_ALIASES = {
+    # Anthropic aliases
+    "sonnet": "claude-sonnet-4-5-20250929",
+    "haiku": "claude-haiku-4-5-20250929",
+    "opus": "claude-opus-4-5-20250929",
+    "claude-sonnet": "claude-sonnet-4-5-20250929",
+    "claude-haiku": "claude-haiku-4-5-20250929",
+    "claude-opus": "claude-opus-4-5-20250929",
+    # OpenAI aliases
+    "gpt4": "gpt-4o",
+    "gpt4o": "gpt-4o",
+    "gpt-4": "gpt-4o",
+    # Google aliases
+    "gemini": "gemini-2.0-flash",
+    "gemini-flash": "gemini-2.0-flash",
+    "gemini-pro": "gemini-1.5-pro",
+}
+
+# Default models per provider
+DEFAULT_MODELS = {
+    "anthropic": "claude-sonnet-4-5-20250929",
+    "openai": "gpt-4o",
+    "google": "gemini-2.0-flash",
+}
+
+
+def resolve_model_name(model_input: str) -> str:
+    """Resolve a model name or alias to the full model name.
+
+    Args:
+        model_input: Model name or alias (e.g., "haiku", "claude-haiku-4-5-20250929")
+
+    Returns:
+        Full model name
+    """
+    # Check if it's an alias first
+    if model_input.lower() in MODEL_ALIASES:
+        return MODEL_ALIASES[model_input.lower()]
+    # Return as-is (might be a full model name or custom model)
+    return model_input
+
+
+def get_provider_for_model(model_name: str) -> str | None:
+    """Determine which provider a model belongs to.
+
+    Args:
+        model_name: Full model name
+
+    Returns:
+        Provider name ("anthropic", "openai", "google") or None if unknown
+    """
+    resolved = resolve_model_name(model_name)
+
+    # Check each provider's model list
+    for provider, models in AVAILABLE_MODELS.items():
+        if resolved in models:
+            return provider
+
+    # Infer from model name patterns
+    if resolved.startswith("claude"):
+        return "anthropic"
+    if resolved.startswith(("gpt", "o1", "o3")):
+        return "openai"
+    if resolved.startswith("gemini"):
+        return "google"
+
+    return None
 
 
 # Maximum argument length for display
@@ -334,15 +427,58 @@ class Settings:
 settings = Settings.from_environment()
 
 
-class SessionState:
-    """Holds mutable session state (auto-approve mode, etc)."""
+def list_available_models() -> dict[str, list[str]]:
+    """Get available models grouped by provider (only for configured providers).
 
-    def __init__(self, auto_approve: bool = False, no_splash: bool = False) -> None:
+    Returns:
+        Dict mapping provider name to list of available models
+    """
+    available = {}
+    if settings.has_anthropic:
+        available["anthropic"] = AVAILABLE_MODELS["anthropic"]
+    if settings.has_openai:
+        available["openai"] = AVAILABLE_MODELS["openai"]
+    if settings.has_google:
+        available["google"] = AVAILABLE_MODELS["google"]
+    return available
+
+
+class SessionState:
+    """Holds mutable session state (auto-approve mode, model, etc)."""
+
+    def __init__(
+        self,
+        auto_approve: bool = False,
+        no_splash: bool = False,
+        model_name: str | None = None,
+    ) -> None:
         self.auto_approve = auto_approve
         self.no_splash = no_splash
         self.exit_hint_until: float | None = None
         self.exit_hint_handle = None
         self.thread_id = str(uuid.uuid4())
+        # Model tracking - will be set after model creation
+        self._model_name: str | None = None
+        self._provider: str | None = None
+        # Use setter to properly set provider
+        if model_name:
+            self.model_name = model_name
+
+    @property
+    def model_name(self) -> str | None:
+        """Get the current model name."""
+        return self._model_name
+
+    @model_name.setter
+    def model_name(self, value: str) -> None:
+        """Set the current model name and update provider."""
+        self._model_name = value
+        self._provider = get_provider_for_model(value)
+
+    @property
+    def provider(self) -> str | None:
+        """Get the current provider name."""
+        return self._provider
 
     def toggle_auto_approve(self) -> bool:
         """Toggle auto-approve and return new state."""
@@ -360,52 +496,108 @@ def get_default_coding_instructions() -> str:
     return default_prompt_path.read_text()
 
 
-def create_model() -> BaseChatModel:
-    """Create the appropriate model based on available API keys.
+def create_model(
+    model_name: str | None = None, *, quiet: bool = False
+) -> tuple[BaseChatModel, str]:
+    """Create a model instance, optionally with a specific model name.
 
-    Uses the global settings instance to determine which model to create.
+    Args:
+        model_name: Optional model name or alias (e.g., "haiku", "claude-opus-4-5-20250929").
+                   If provided, determines the provider. If not, uses environment defaults.
+        quiet: If True, suppress the "Using model" message.
 
     Returns:
-        ChatModel instance (OpenAI or Anthropic)
+        Tuple of (ChatModel instance, resolved model name)
 
     Raises:
-        SystemExit if no API key is configured
+        SystemExit if no API key is configured for the required provider
+        ValueError if model requires a provider without configured API key
     """
-    if settings.has_openai:
+    # Resolve alias to full model name
+    resolved_name = resolve_model_name(model_name) if model_name else None
+
+    # Determine provider from model name or fall back to available providers
+    if resolved_name:
+        provider = get_provider_for_model(resolved_name)
+        if provider:
+            # Verify API key is available for this provider
+            if provider == "anthropic" and not settings.has_anthropic:
+                console.print(
+                    f"[bold red]Error:[/bold red] Model '{resolved_name}' requires ANTHROPIC_API_KEY"
+                )
+                sys.exit(1)
+            if provider == "openai" and not settings.has_openai:
+                console.print(
+                    f"[bold red]Error:[/bold red] Model '{resolved_name}' requires OPENAI_API_KEY"
+                )
+                sys.exit(1)
+            if provider == "google" and not settings.has_google:
+                console.print(
+                    f"[bold red]Error:[/bold red] Model '{resolved_name}' requires GOOGLE_API_KEY"
+                )
+                sys.exit(1)
+        else:
+            # Unknown model - try to use it with any available provider
+            # Prefer Anthropic > OpenAI > Google for unknown models
+            if settings.has_anthropic:
+                provider = "anthropic"
+            elif settings.has_openai:
+                provider = "openai"
+            elif settings.has_google:
+                provider = "google"
+            else:
+                console.print("[bold red]Error:[/bold red] No API key configured.")
+                sys.exit(1)
+    else:
+        # No model specified - use default based on available providers
+        provider = None
+
+    # Create model based on provider
+    if provider == "openai" or (provider is None and settings.has_openai):
         from langchain_openai import ChatOpenAI
 
-        model_name = os.environ.get("OPENAI_MODEL", "gpt-5-mini")
-        console.print(f"[dim]Using OpenAI model: {model_name}[/dim]")
-        return ChatOpenAI(
-            model=model_name,
-        )
-    if settings.has_anthropic:
+        final_name = resolved_name or os.environ.get("OPENAI_MODEL", DEFAULT_MODELS["openai"])
+        if not quiet:
+            console.print(f"[dim]Using OpenAI model: {final_name}[/dim]")
+        return ChatOpenAI(model=final_name), final_name
+
+    if provider == "anthropic" or (provider is None and settings.has_anthropic):
         from langchain_anthropic import ChatAnthropic
 
-        model_name = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-5-20250929")
-        console.print(f"[dim]Using Anthropic model: {model_name}[/dim]")
-        return ChatAnthropic(
-            model_name=model_name,
-            # The attribute exists, but it has a Pydantic alias which
-            # causes issues in IDEs/type checkers.
-            max_tokens=20_000,  # type: ignore[arg-type]
+        final_name = resolved_name or os.environ.get(
+            "ANTHROPIC_MODEL", DEFAULT_MODELS["anthropic"]
         )
-    if settings.has_google:
+        if not quiet:
+            console.print(f"[dim]Using Anthropic model: {final_name}[/dim]")
+        return (
+            ChatAnthropic(
+                model_name=final_name,
+                max_tokens=20_000,  # type: ignore[arg-type]
+            ),
+            final_name,
+        )
+
+    if provider == "google" or (provider is None and settings.has_google):
         from langchain_google_genai import ChatGoogleGenerativeAI
 
-        model_name = os.environ.get("GOOGLE_MODEL", "gemini-3-pro-preview")
-        console.print(f"[dim]Using Google Gemini model: {model_name}[/dim]")
-        return ChatGoogleGenerativeAI(
-            model=model_name,
-            temperature=0,
-            max_tokens=None,
+        final_name = resolved_name or os.environ.get("GOOGLE_MODEL", DEFAULT_MODELS["google"])
+        if not quiet:
+            console.print(f"[dim]Using Google Gemini model: {final_name}[/dim]")
+        return (
+            ChatGoogleGenerativeAI(
+                model=final_name,
+                temperature=0,
+                max_tokens=None,
+            ),
+            final_name,
         )
+
     console.print("[bold red]Error:[/bold red] No API key configured.")
     console.print("\nPlease set one of the following environment variables:")
-    console.print("  - OPENAI_API_KEY     (for OpenAI models like gpt-5-mini)")
+    console.print("  - OPENAI_API_KEY     (for OpenAI models like gpt-4o)")
     console.print("  - ANTHROPIC_API_KEY  (for Claude models)")
     console.print("  - GOOGLE_API_KEY     (for Google Gemini models)")
     console.print("\nExample:")
-    console.print("  export OPENAI_API_KEY=your_api_key_here")
+    console.print("  export ANTHROPIC_API_KEY=your_api_key_here")
     console.print("\nOr add it to your .env file.")
     sys.exit(1)

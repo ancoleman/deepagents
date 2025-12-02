@@ -126,6 +126,11 @@ def parse_args():
         action="store_true",
         help="Disable the startup splash screen",
     )
+    parser.add_argument(
+        "--model",
+        "-m",
+        help="Model to use (e.g., 'haiku', 'opus', 'claude-sonnet-4-5-20250929', or custom model name)",
+    )
 
     return parser.parse_args()
 
@@ -139,17 +144,26 @@ async def simple_cli(
     sandbox_type: str | None = None,
     setup_script_path: str | None = None,
     no_splash: bool = False,
+    recreate_agent_callback=None,
 ) -> None:
     """Main CLI loop.
 
     Args:
+        agent: The agent instance to use
+        assistant_id: Agent identifier for memory storage
+        session_state: Session state with settings like auto_approve, model_name
+        baseline_tokens: Baseline token count for tracking
         backend: Backend for file operations (CompositeBackend)
         sandbox_type: Type of sandbox being used (e.g., "modal", "runloop", "daytona").
                      If None, running in local mode.
-        sandbox_id: ID of the active sandbox
         setup_script_path: Path to setup script that was run (if any)
         no_splash: If True, skip displaying the startup splash screen
+        recreate_agent_callback: Optional callback(model_name) -> (agent, baseline_tokens)
+                                for model switching at runtime
     """
+    # Use a mutable container to allow agent replacement during model switch
+    current_agent = [agent]
+    current_baseline = [baseline_tokens]
     console.clear()
     if not no_splash:
         console.print(DEEP_AGENTS_ASCII, style=f"bold {COLORS['primary']}")
@@ -245,10 +259,35 @@ async def simple_cli(
 
         # Check for slash commands first
         if user_input.startswith("/"):
-            result = handle_command(user_input, agent, token_tracker)
+            result = handle_command(user_input, current_agent[0], token_tracker, session_state)
             if result == "exit":
                 console.print("\nGoodbye!", style=COLORS["primary"])
                 break
+            # Handle model switch request
+            if isinstance(result, str) and result.startswith("switch_model:"):
+                new_model_name = result.split(":", 1)[1]
+                if recreate_agent_callback:
+                    try:
+                        console.print(f"\n[yellow]Switching to model: {new_model_name}...[/yellow]")
+                        new_agent, new_baseline = recreate_agent_callback(new_model_name)
+                        current_agent[0] = new_agent
+                        current_baseline[0] = new_baseline
+                        token_tracker.set_baseline(new_baseline)
+                        # Reset conversation state for new model
+                        from langgraph.checkpoint.memory import InMemorySaver
+
+                        current_agent[0].checkpointer = InMemorySaver()
+                        token_tracker.reset()
+                        console.print(
+                            f"[green]✓ Now using: {session_state.model_name}[/green]\n"
+                        )
+                    except Exception as e:
+                        console.print(f"\n[red]Failed to switch model: {e}[/red]\n")
+                else:
+                    console.print(
+                        "\n[yellow]Model switching not available in this session[/yellow]\n"
+                    )
+                continue
             if result:
                 # Command was handled, continue to next input
                 continue
@@ -264,7 +303,12 @@ async def simple_cli(
             break
 
         await execute_task(
-            user_input, agent, assistant_id, session_state, token_tracker, backend=backend
+            user_input,
+            current_agent[0],
+            assistant_id,
+            session_state,
+            token_tracker,
+            backend=backend,
         )
 
 
@@ -288,6 +332,9 @@ async def _run_agent_session(
         sandbox_type: Type of sandbox being used
         setup_script_path: Path to setup script that was run (if any)
     """
+    from .agent import get_system_prompt
+    from .token_utils import calculate_baseline_tokens
+
     # Create agent with conditional tools
     tools = [http_request, fetch_url]
     if settings.has_tavily:
@@ -298,12 +345,28 @@ async def _run_agent_session(
     )
 
     # Calculate baseline token count for accurate token tracking
-    from .agent import get_system_prompt
-    from .token_utils import calculate_baseline_tokens
-
     agent_dir = settings.get_agent_dir(assistant_id)
     system_prompt = get_system_prompt(assistant_id=assistant_id, sandbox_type=sandbox_type)
     baseline_tokens = calculate_baseline_tokens(model, agent_dir, system_prompt, assistant_id)
+
+    # Create callback for model switching at runtime
+    def recreate_agent_callback(new_model_name: str):
+        """Recreate agent with a new model for runtime model switching."""
+        # Create new model
+        new_model, resolved_name = create_model(new_model_name, quiet=True)
+        session_state.model_name = resolved_name
+
+        # Create new agent with the same configuration
+        new_agent, _ = create_agent_with_config(
+            new_model, assistant_id, tools, sandbox=sandbox_backend, sandbox_type=sandbox_type
+        )
+
+        # Calculate new baseline tokens
+        new_baseline = calculate_baseline_tokens(
+            new_model, agent_dir, system_prompt, assistant_id
+        )
+
+        return new_agent, new_baseline
 
     await simple_cli(
         agent,
@@ -314,6 +377,7 @@ async def _run_agent_session(
         sandbox_type=sandbox_type,
         setup_script_path=setup_script_path,
         no_splash=session_state.no_splash,
+        recreate_agent_callback=recreate_agent_callback,
     )
 
 
@@ -323,6 +387,7 @@ async def main(
     sandbox_type: str = "none",
     sandbox_id: str | None = None,
     setup_script_path: str | None = None,
+    model_name: str | None = None,
 ) -> None:
     """Main entry point with conditional sandbox support.
 
@@ -332,8 +397,10 @@ async def main(
         sandbox_type: Type of sandbox ("none", "modal", "runloop", "daytona")
         sandbox_id: Optional existing sandbox ID to reuse
         setup_script_path: Optional path to setup script to run in sandbox
+        model_name: Optional model name or alias to use
     """
-    model = create_model()
+    model, resolved_model_name = create_model(model_name)
+    session_state.model_name = resolved_model_name
 
     # Branch 1: User wants a sandbox
     if sandbox_type != "none":
@@ -414,6 +481,7 @@ def cli_main() -> None:
                     args.sandbox,
                     args.sandbox_id,
                     args.sandbox_setup,
+                    args.model,
                 )
             )
     except KeyboardInterrupt:
